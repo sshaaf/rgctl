@@ -8,7 +8,8 @@
 //! and hashes the spilled bincode blobs for digest identity.
 
 use crate::columnar_snapshot::{
-    EdgeRow, StringPool, append_node_columnar_prehashed, write_columnar_assembled,
+    EdgeRow, StringPool, append_node_columnar_prehashed, edge_digest_bytes, encode_edge_pad,
+    write_columnar_assembled,
 };
 use crate::csr::edge_type_to_u8;
 use crate::schema::{Edge, Node, NodeType};
@@ -114,12 +115,16 @@ impl SegmentedSpill {
 
     /// Append an edge as length-prefixed bincode with sort key prefix.
     ///
-    /// Serializes [`Edge::for_columnar_digest`] so digest bytes match topology-only
-    /// columnar rows after rematerialize/compact.
+    /// Serializes the **full** edge so pad-encoded properties (notably
+    /// `call_site_line`) survive the spill. The content digest stays
+    /// topology-only: [`write_columnar_from_spill`] hashes
+    /// `edge_digest_bytes`, which canonicalizes via
+    /// [`Edge::for_columnar_digest`] before hashing, so digest bytes still
+    /// match topology-only columnar rows after rematerialize/compact.
     pub fn append_edge(&mut self, edge: &Edge) -> Result<()> {
         let canonical = edge.for_columnar_digest();
         self.scratch.clear();
-        bincode::serialize_into(&mut self.scratch, &canonical)
+        bincode::serialize_into(&mut self.scratch, edge)
             .map_err(|e| Error::SerdeError(format!("segmented spill edge serialize: {e}")))?;
         let mut key = [0u8; EDGE_KEY_LEN];
         key[..16].copy_from_slice(canonical.from.as_bytes());
@@ -328,7 +333,12 @@ pub fn write_columnar_from_spill(spill: FinishedSpill, path: &Path) -> Result<St
             }
             prev_key = Some(rec.key);
             prev_key_len = rec.key_len;
-            hasher.update(&rec.blob);
+            // The record holds the full edge; hash its topology-only
+            // canonical form so the content digest is unchanged, and carry the
+            // pad-encoded properties into the row.
+            let edge: Edge = bincode::deserialize(&rec.blob)
+                .map_err(|e| Error::SerdeError(format!("segmented spill edge deserialize: {e}")))?;
+            hasher.update(&edge_digest_bytes(&edge)?);
             let from = Uuid::from_bytes(rec.key[..16].try_into().unwrap());
             let to = Uuid::from_bytes(rec.key[16..32].try_into().unwrap());
             let edge_type = rec.key[32];
@@ -336,7 +346,7 @@ pub fn write_columnar_from_spill(spill: FinishedSpill, path: &Path) -> Result<St
                 from: *from.as_bytes(),
                 to: *to.as_bytes(),
                 edge_type,
-                _pad: [0; 7],
+                _pad: encode_edge_pad(&edge),
             });
         }
     }
@@ -641,5 +651,55 @@ mod tests {
             read_one_record_at(&mut bytes.as_slice(), NODE_KEY_LEN, "node", 0, 1).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("truncated"), "{msg}");
+    }
+
+    /// `call_site_line` must survive the spill round-trip.
+    ///
+    /// The columnar edge row reserves pad bytes for it and the extractor sets
+    /// it on every `Calls` edge, but the spill previously serialized only the
+    /// topology-only canonical edge, so the property was destroyed before the
+    /// pad was ever encoded. Without it a dependency-upgrade finding can only
+    /// cite the enclosing declaration, not the line that makes the call.
+    #[test]
+    fn spill_preserves_call_site_line_without_changing_digest() {
+        use crate::SnapshotNodeStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let caller = Node::new(NodeType::Function, "caller".to_string());
+        let callee = Node::new(NodeType::Function, "callee".to_string());
+
+        let plain = Edge::new(caller.id, callee.id, EdgeType::Calls);
+        let annotated = Edge::new(caller.id, callee.id, EdgeType::Calls)
+            .with_property("call_site_line".into(), "4242".into());
+
+        let write = |edge: &Edge, name: &str| -> String {
+            let mut spill = SegmentedSpill::create(dir.path().join(name)).unwrap();
+            spill.append_node(&caller).unwrap();
+            spill.append_node(&callee).unwrap();
+            spill.append_edge(edge).unwrap();
+            write_columnar_from_spill(
+                spill.finish().unwrap(),
+                &dir.path().join(format!("{name}.bin")),
+            )
+            .unwrap()
+        };
+
+        let plain_digest = write(&plain, "plain");
+        let annotated_digest = write(&annotated, "annotated");
+
+        // The content digest is topology-only, so the property must not move it.
+        assert_eq!(
+            plain_digest, annotated_digest,
+            "edge properties must not change the content digest"
+        );
+
+        let store = SnapshotNodeStore::open(&dir.path().join("annotated.bin")).unwrap();
+        let edges = store.prepared().unwrap().edges;
+        assert_eq!(edges.len(), 1);
+        assert_eq!(
+            edges[0].properties.get("call_site_line").map(String::as_str),
+            Some("4242"),
+            "call_site_line must survive the spill round-trip"
+        );
     }
 }

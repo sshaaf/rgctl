@@ -1363,7 +1363,7 @@ fn encode_node_row(row: &NodeRow) -> [u8; NODE_ROW_SIZE] {
     buf
 }
 
-fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
+pub(crate) fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
     if edge.properties.is_empty() {
         return [0u8; 7];
     }
