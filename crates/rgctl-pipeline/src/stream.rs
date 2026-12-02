@@ -1,6 +1,6 @@
 //! Bounded-channel streaming between parallel extractors and sequential graph merge.
 
-use crate::parallel::with_pool;
+use crate::parallel::with_large_pool;
 use crossbeam::channel::{Receiver, bounded};
 use rayon::prelude::*;
 use rgctl_error::Result;
@@ -62,7 +62,9 @@ pub fn start_parallel_extraction(
 ) -> Receiver<std::result::Result<FileExtraction, ExtractionFailure>> {
     let (tx, rx) = bounded(capacity);
     std::thread::spawn(move || {
-        with_pool(thread_count, || {
+        // Large stack: `extract_file_with_source` parses the file and walks the
+        // resulting tree recursively, so depth follows the input's nesting.
+        with_large_pool(thread_count, || {
             files.par_iter().for_each(|path| {
                 let read_start = Instant::now();
                 let read_result = std::fs::read(path);
@@ -225,5 +227,51 @@ mod tests {
         assert_eq!(tails.len(), 1);
         assert!(stats.extract_phases.parse_cpu > Duration::ZERO);
         assert!(stats.extract_phases.pass1_wall > Duration::ZERO);
+    }
+
+    /// Extraction must run on a stack deep enough for machine-generated source.
+    ///
+    /// Regression test for a stack overflow that aborted the whole process:
+    /// extraction workers ran on the default-stack pool (~2 MiB), while parsing
+    /// and walking a syntax tree recurses once per nesting level. ANTLR-generated
+    /// Java lexers and parsers build a single string from >1000 chained `+`
+    /// operators, which tree-sitter represents as an equally deep left-leaning
+    /// tree, so `rgctl discover` aborted with SIGABRT on any repository that
+    /// vendored one.
+    ///
+    /// 2000 operands overflows a 2 MiB stack but needs well under the 16 MiB the
+    /// large-stack pool provides. A regression does not fail this assertion --
+    /// it aborts the test binary with "fatal runtime error: stack overflow",
+    /// which is exactly how the bug presented to users.
+    #[test]
+    fn extraction_survives_deeply_nested_source() {
+        const OPERANDS: usize = 2000;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("Deep.java");
+        let mut src = String::from("public class Deep {\n    public static final String S =\n");
+        for _ in 0..OPERANDS - 1 {
+            src.push_str("        \"x\" +\n");
+        }
+        src.push_str("        \"x\";\n}\n");
+        std::fs::write(&path, &src).unwrap();
+
+        let registry = Arc::new(rgctl_languages::default_registry());
+        let extractor = Extractor::new(Arc::clone(&registry));
+        let mut builder = GraphBuilder::new();
+
+        let (stats, _tails, _lossless_sidecars) = stream_into_graph(
+            Some(2),
+            &extractor,
+            registry,
+            &[path],
+            8,
+            &mut builder,
+            || {},
+        )
+        .unwrap();
+
+        assert_eq!(stats.files_processed, 1);
+        assert!(stats.extraction_failures.is_empty());
     }
 }

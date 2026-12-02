@@ -18,7 +18,7 @@ use rgctl_graph::{
     DeltaSegment, MmappedGraphSnapshot, compact_repo_snapshot, compact_snapshot_file,
     write_columnar_from_backend,
 };
-use rgctl_pipeline::parallel::par_map;
+use rgctl_pipeline::parallel::par_map_large;
 use rgctl_pipeline::stream::{DEFAULT_STREAM_CHANNEL_CAPACITY, stream_into_graph};
 use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
 use rgctl_registry::LanguageRegistry;
@@ -735,7 +735,8 @@ impl IncrementalUpdater {
         }
         let repo_root = repo_root.to_path_buf();
 
-        let pending_edges = par_map(self.config.thread_count, changed_files, |path| {
+        // Large stack: `extract_file` recurses over the parsed tree.
+        let pending_edges = par_map_large(self.config.thread_count, changed_files, |path| {
             let Ok(extraction) = extractor.extract_file(path) else {
                 return Vec::new();
             };

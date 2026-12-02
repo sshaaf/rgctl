@@ -5,7 +5,7 @@ mod pipeline;
 pub mod stream;
 
 pub use parallel::{
-    large_stack_thread_pool, par_filter_map, par_map, thread_pool, with_large_pool,
+    large_stack_thread_pool, par_filter_map, par_map, par_map_large, thread_pool, with_large_pool,
     with_large_stack, with_pool,
 };
 pub use pipeline::{PipelineConfig, PipelineStats, ProcessingPipeline};

@@ -6,11 +6,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Default Rayon worker stack (OS default, typically ~2 MiB on macOS).
-/// Used for extract, preload, and other shallow work.
+///
+/// Only for work whose recursion depth does not scale with the shape of the
+/// source being analyzed — preloading file contents, I/O fan-out and similar.
+/// Anything that parses or walks a syntax tree must use the large-stack pool:
+/// tree-sitter and the plugin AST walkers recurse once per nesting level, so a
+/// single machine-generated file can exhaust ~2 MiB and abort the process.
 const _DEFAULT_WORKER_STACK_SIZE: usize = 0; // rayon default
 
-/// CFG / field-write workers that may still hit deep native stacks before iterative
-/// lowering completes on every path.
+/// Stack for workers that recurse over syntax trees: extraction, CFG and
+/// field-write passes.
+///
+/// Depth is a property of the input, not of rgctl: ANTLR-generated Java lexers
+/// and parsers contain single expressions with >1000 chained `+` operators,
+/// which tree-sitter represents as an equally deep left-leaning tree. Measured
+/// on such files, recursion costs roughly 2 KiB of stack per nesting level, so
+/// 16 MiB absorbs chains of about 8000 operands -- roughly six times the
+/// deepest observed in real generated sources.
 const LARGE_WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -57,7 +69,8 @@ fn get_pool(key: PoolKey) -> Arc<ThreadPool> {
 
 /// Return a process-wide Rayon pool for `thread_count` (`None` = global default pool).
 ///
-/// Workers use the OS default stack size.
+/// Workers use the OS default stack size. Do not use this for work that walks a
+/// syntax tree; see [`large_stack_thread_pool`].
 pub fn thread_pool(thread_count: Option<usize>) -> Arc<ThreadPool> {
     get_pool(PoolKey {
         threads: thread_count,
@@ -74,6 +87,9 @@ pub fn large_stack_thread_pool(thread_count: Option<usize>) -> Arc<ThreadPool> {
 }
 
 /// Run `f` on the default-stack pooled Rayon executor for `thread_count`.
+///
+/// Only for work that does not recurse over a syntax tree; otherwise use
+/// [`with_large_pool`].
 pub fn with_pool<R, F>(thread_count: Option<usize>, f: F) -> R
 where
     F: FnOnce() -> R + Send,
@@ -118,6 +134,18 @@ where
     F: Fn(&T) -> R + Sync + Send,
 {
     with_pool(thread_count, || items.par_iter().map(f).collect())
+}
+
+/// Like [`par_map`], but on the large-stack pool.
+///
+/// Required for any closure that parses or walks a syntax tree.
+pub fn par_map_large<T, R, F>(thread_count: Option<usize>, items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync + Send,
+{
+    with_large_pool(thread_count, || items.par_iter().map(f).collect())
 }
 
 /// Run a parallel iterator and keep only `Some` results.
